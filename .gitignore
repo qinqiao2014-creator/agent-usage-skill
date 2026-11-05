@@ -33,3 +33,6 @@ snappy_*.py
 count_*.py
 list_dou*.py
 _shots/
+
+# 浏览器/账号取证产物（含真实 JWT、Cookie、Doubao 聊天库副本，绝不入库）
+tools/idbdecode/
