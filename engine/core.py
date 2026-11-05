@@ -98,6 +98,28 @@ def _conn():
             est INTEGER DEFAULT 0,
             PRIMARY KEY(agent, day, source_file)
         );
+        -- 账户累计量的高水位（防衰减判决用，每 agent 单行）
+        -- 适用对象：云端只给「累计消耗」而无历史时序的 agent（如豆包）。
+        -- sessions/daily 都是覆盖式写入、零历史，一旦接口回落就无从恢复，
+        -- 故单独存一份只增不减的水位。
+        CREATE TABLE IF NOT EXISTS agent_high_water(
+            agent TEXT PRIMARY KEY,
+            high_water_pct REAL DEFAULT 0,
+            high_water_tokens INTEGER DEFAULT 0,
+            high_water_count INTEGER DEFAULT 0,
+            updated_at INTEGER DEFAULT 0
+        );
+        -- 账户用量的完整时序（每 agent 每天一行，只增不减）
+        -- daily 表记的是「当天消耗」且会被引擎按数据源覆盖；本表按天留存历史，
+        -- 用于趋势回溯与防衰减时重建曲线。
+        CREATE TABLE IF NOT EXISTS agent_usage_history(
+            agent TEXT NOT NULL,
+            day TEXT NOT NULL,
+            pct REAL DEFAULT 0,
+            tokens INTEGER DEFAULT 0,
+            updated_at INTEGER DEFAULT 0,
+            PRIMARY KEY(agent, day)
+        );
     ''')
     return con
 
@@ -107,6 +129,10 @@ def scan(full=False, only=None):
     plugins = get_plugins()
     con = _conn()
     now = int(time.time() * 1000)
+
+    # 读取上次总用量，用于异常检测
+    prev_total_row = con.execute('select value from meta where key=?', ('total_tokens',)).fetchone()
+    prev_total = int(prev_total_row[0]) if prev_total_row else 0
 
     def need(f, path, fp):
         if f:
@@ -121,6 +147,7 @@ def scan(full=False, only=None):
             ('fp:' + path, fp))
 
     stats = {}
+    changed_files = 0
     for plug in plugins:
         key = plug['key']
         if only and key not in only:
@@ -136,11 +163,24 @@ def scan(full=False, only=None):
             rows = result.get('sessions') or []
             daily_rows = result.get('daily') or []
             daily_files = result.get('daily_files') or []
+            changed_files += len(daily_files)
         else:
             rows = result
             daily_rows = []
             daily_files = []
         upserted = 0
+        # 先删该数据源旧行（sessions + daily），再插入 —— 必须「先删后插」：
+        # ① 插件可能改了 session_id 粒度（如 ccswitch 按 model 拆分成 sid@model），
+        #    旧粒度 session_id 的残留行不删会与新行并存 ⇒ 总量重复计算；
+        # ② 若「先插后删」，这批 delete 会把刚插入的新行一并删掉
+        #    （数据被整批清空，upserted 计数却非 0）。
+        # 删除范围必须同时限定 agent：一个插件可能报多个 agent（如 ccswitch 同时报 codex+claude），
+        # 若只按 source_file 删，会误删同源下其他 agent 的行。
+        agents_in_rows = {key} | {d.get('agent', key) for d in daily_rows}
+        for df in daily_files:
+            for ag in agents_in_rows:
+                con.execute('delete from sessions where agent=? and source_file=?', (ag, df))
+                con.execute('delete from daily where agent=? and source_file=?', (ag, df))
         for r in rows:
             con.execute('''
                 insert into sessions(agent, session_id, title, cwd, model, provider,
@@ -164,10 +204,6 @@ def scan(full=False, only=None):
                   r['cache_write_tokens'], r['total_tokens'], r['cost'], r['est'],
                   r['source_file'], now))
             upserted += 1
-        # 按天真实聚合（插件返回的 daily）：先删该数据源旧行，再插入
-        # 一个插件可能报多个 agent（如 ccswitch 同时报 codex+claude），按 source_file 删
-        for df in daily_files:
-            con.execute('delete from daily where source_file=?', (df,))
         for d in daily_rows:
             d_agent = d.get('agent', key)
             con.execute(
@@ -178,8 +214,23 @@ def scan(full=False, only=None):
         stats[key] = {'status': 'ok', 'upserted': upserted,
                       'seconds': round(time.time() - t0, 2)}
 
+    # 计算本次总用量
+    current_total_row = con.execute('select sum(total_tokens) from sessions').fetchone()
+    current_total = int(current_total_row[0] or 0)
+
+    # 异常检测：如果总用量下降超过 10%，自动触发全量扫描纠错
+    if not full and prev_total > 0 and current_total > 0:
+        drop_ratio = (prev_total - current_total) / prev_total
+        if drop_ratio > 0.1:
+            stats['_auto_full_rescan'] = f'总用量下降 {drop_ratio*100:.1f}%，自动触发全量纠错'
+            con.close()
+            return scan(full=True, only=only)
+
     con.execute('insert or replace into meta(key, value) values(?,?)',
                 ('last_scan_ms', str(now)))
+    # 存本次总用量，用于下次增量扫描的异常检测
+    con.execute('insert or replace into meta(key, value) values(?,?)',
+                ('total_tokens', str(current_total)))
     con.commit()
 
     # 收集本次扫描实际出现的 agent（含多 agent 插件的子 agent），用于清理残留
@@ -198,7 +249,7 @@ def scan(full=False, only=None):
             con.execute('delete from daily where agent not in (%s)' % ph, al)
             con.commit()
 
-    data = build_json(con, now, plugins)
+    data = build_json(con, now, plugins, stats)
     con.close()
 
     with open(JSON_PATH, 'w', encoding='utf-8') as f:
@@ -207,7 +258,7 @@ def scan(full=False, only=None):
     return data, stats
 
 
-def build_json(con, now, plugins=None):
+def build_json(con, now, plugins=None, stats=None):
     plugins = plugins or get_plugins()
     names = {p['key']: p['name'] for p in plugins}
     est_flags = {p['key']: p['estimate'] for p in plugins}
@@ -286,6 +337,15 @@ def build_json(con, now, plugins=None):
     total_real = sum(a['real_tokens'] for a in agents.values())
     total_est = sum(a['est_tokens'] for a in agents.values())
     coverage = []
+    # 采集中断的 agent 必须显式报出来（且排最前）：
+    # 它库里还留着旧数据，所以既不会进 'empty'、也不会消失，
+    # 卡片照常显示旧值 + "估算"徽章 —— 看上去一切正常。
+    # 若不报，用户永远不知道 cookie 已失效、数据早就冻住了。
+    for k, st in (stats or {}).items():
+        if st.get('status') == 'error':
+            pname = next((p['name'] for p in (plugins or []) if p['key'] == k), k)
+            coverage.append({'agent': k, 'name': pname,
+                             'status': 'error', 'note': st.get('error', '')})
     for p in plugins:
         k = p['key']
         if k not in agents:

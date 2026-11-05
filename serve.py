@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-serve.py — Agent Token Monitor 本地服务（v2：HTTP + SSE 实时推送 + 插件 API）。
+serve.py — 算力资源管理局本地服务（v2：HTTP + SSE 实时推送 + 插件 API）。
 
 路由：
   /             -> web/dashboard.html（内嵌最新数据）
@@ -113,6 +113,39 @@ class Handler(BaseHTTPRequestHandler):
                 })
             self._send_json({'ok': True, 'plugins': plugs})
             return
+        if path == '/api/hourly':
+            import sqlite3, datetime
+            db = core.DB_PATH
+            now = datetime.datetime.now()
+            today_str = now.strftime('%Y-%m-%d')
+            hours = [{'hour': f'{h:02d}:00', 'agents': {}} for h in range(24)]
+            if os.path.exists(db):
+                con = sqlite3.connect(db)
+                start_ms = int(now.replace(hour=0,minute=0,second=0).timestamp()*1000)
+                end_ms = int(now.replace(hour=23,minute=59,second=59).timestamp()*1000)
+                rows = con.execute(
+                    "select agent, last_activity_at, total_tokens from sessions "
+                    "where last_activity_at >= ? and last_activity_at <= ?",
+                    (start_ms, end_ms)).fetchall()
+                con.close()
+                for ag, ts, tok in rows:
+                    hr = datetime.datetime.fromtimestamp(ts/1000).hour
+                    hours[hr]['agents'][ag] = hours[hr]['agents'].get(ag, 0) + (tok or 0)
+            self._send_json({'ok': True, 'date': today_str, 'hours': hours})
+            return
+
+        # ===== Agent 友好接口（给 AI 调用，返回精简结构化数据） =====
+        if path == '/api/agent/summary':
+            self._handle_agent_summary()
+            return
+        m = re.match(r'^/api/agent/agents/([A-Za-z0-9_]+)/usage$', path)
+        if m:
+            self._handle_agent_agent_usage(m.group(1))
+            return
+        if path == '/api/agent/config':
+            self._handle_agent_config_get()
+            return
+
         if path == '/api/stream':
             self._sse_loop()
             return
@@ -202,6 +235,67 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         self._send_json({'ok': ok, 'message': msg}, 200 if ok else 400)
 
+    # ===== Agent 友好接口 handler =====
+
+    def _handle_agent_summary(self):
+        """返回精简的用量摘要，AI 不用解析复杂 JSON。"""
+        data = load_data()
+        if data is None:
+            self._send_json({'ok': False, 'error': '尚未扫描'}, 404)
+            return
+        agents = data.get('agents', [])
+        summary = {
+            'total_tokens': data.get('totals', {}).get('total_tokens', 0),
+            'real_tokens': data.get('totals', {}).get('real_tokens', 0),
+            'est_tokens': data.get('totals', {}).get('est_tokens', 0),
+            'agent_count': len(agents),
+            'agents': [
+                {
+                    'key': a.get('key'),
+                    'name': a.get('name', a.get('key')),
+                    'total_tokens': a.get('total_tokens', 0),
+                    'sessions': a.get('count', 0),
+                    'estimate': a.get('est', 0),
+                }
+                for a in agents
+            ],
+        }
+        self._send_json({'ok': True, 'summary': summary})
+
+    def _handle_agent_agent_usage(self, key):
+        """返回单个 agent 的详细用量。"""
+        data = load_data()
+        if data is None:
+            self._send_json({'ok': False, 'error': '尚未扫描'}, 404)
+            return
+        agents = data.get('agents', [])
+        found = [a for a in agents if a.get('key') == key]
+        if not found:
+            self._send_json({'ok': False, 'error': f'agent {key} 未找到'}, 404)
+            return
+        self._send_json({'ok': True, 'agent': found[0]})
+
+    def _handle_agent_config_get(self):
+        """查看本地配置（比如 doubao cookie 是否已配置）。"""
+        import os as _os
+        config_path = _os.path.expanduser("~/.doubao-usage/config.json")
+        if not _os.path.isfile(config_path):
+            self._send_json({'ok': True, 'config_exists': False, 'path': config_path})
+            return
+        try:
+            with open(config_path, 'r') as f:
+                config = json.load(f)
+            # 不返回敏感值，只返回 key 列表
+            keys = list(config.keys())
+            self._send_json({
+                'ok': True,
+                'config_exists': True,
+                'path': config_path,
+                'keys': keys,
+            })
+        except Exception as e:
+            self._send_json({'ok': False, 'error': str(e)}, 500)
+
     def _async_refresh(self):
         try:
             run_scan(full=False)
@@ -246,7 +340,7 @@ def main():
     import argparse
     from engine.watcher import Watcher
 
-    ap = argparse.ArgumentParser(description='Agent Token Monitor 本地服务')
+    ap = argparse.ArgumentParser(description='算力资源管理局 本地服务')
     ap.add_argument('--port', type=int, default=8765)
     ap.add_argument('--open', action='store_true', help='启动后自动打开浏览器')
     ap.add_argument('--interval', type=float, default=5.0, help='实时监控轮询间隔（秒）')
@@ -262,7 +356,7 @@ def main():
     watcher = Watcher(interval=args.interval, on_update=publish, scan_lock=scan_lock)
     watcher.start()
 
-    print('Agent Token Monitor 已启动:', url)
+    print('算力资源管理局 已启动:', url)
     print('实时监控：每 %ss 检测数据源变化，变化自动推送。按 Ctrl+C 停止。' % args.interval)
     if args.open:
         import webbrowser
