@@ -137,7 +137,14 @@ footer{margin-top:24px;padding-top:14px;border-top:1px solid var(--line);font-si
             <option value="30">近 30 天</option>
             <option value="90">近 90 天</option>
             <option value="all">全部</option>
+            <option value="custom">自定义时间段</option>
           </select>
+          <span id="customRangeCtrl" style="display:none;align-items:center;gap:6px;margin-left:8px">
+            <input type="date" id="customStart" style="width:140px" title="开始日期">
+            <span style="color:#8A93A2">~</span>
+            <input type="date" id="customEnd" style="width:140px" title="结束日期">
+            <button class="btn" id="customApply" type="button">应用</button>
+          </span>
         </span>
       </h2>
       <div class="chart tall" id="dailyChart"></div>
@@ -220,9 +227,10 @@ loadECharts('https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js', fu
 'use strict';
 const PALETTE = {
   codex:'#2F5FD0', claude:'#E07B39', workbuddy:'#0F8A7D', codebuddy:'#4E9A2F',
-  kimi:'#7A5CF0', zcode:'#B0601F', qwenworkcn:'#C7448A', doubao:'#0EA5E9'
+  kimi:'#7A5CF0', zcode:'#B0601F', qwenworkcn:'#C7448A', doubao:'#0EA5E9',
+  namiwork:'#D4467B'
 };
-const AGENT_ORDER = ['codex','claude','workbuddy','codebuddy','kimi','zcode','qwenworkcn','doubao'];
+const AGENT_ORDER = ['codex','claude','workbuddy','codebuddy','kimi','zcode','qwenworkcn','doubao','namiwork'];
 const colorOf = k => PALETTE[k] || '#8A93A2';
 
 function fmt(n){
@@ -244,8 +252,9 @@ let data = (DATA && typeof DATA === 'object') ? DATA : null;
 let filterAgent = '';
 // 区间选择：默认近 3 天，并记住用户上次的选择（下次打开沿用）
 const RANGE_KEY = 'agentUsage.range';
+const CUSTOM_RANGE_KEY = 'agentUsage.customRange';
 const RANGE_DEFAULT = '3';
-const RANGE_VALID = ['1','3','7','14','30','90','all'];
+const RANGE_VALID = ['1','3','7','14','30','90','all','custom'];
 function loadRange(){
   try {
     const v = localStorage.getItem(RANGE_KEY);
@@ -254,6 +263,54 @@ function loadRange(){
   return RANGE_DEFAULT;
 }
 let range = loadRange();
+// 自定义区间独立持久化；默认最近 30 天（含今天）
+let customStart = '', customEnd = '';
+function toDateInput(d){
+  const y=d.getFullYear(), m=String(d.getMonth()+1).padStart(2,'0'), day=String(d.getDate()).padStart(2,'0');
+  return `${y}-${m}-${day}`;
+}
+function loadCustomRange(){
+  try {
+    const raw = localStorage.getItem(CUSTOM_RANGE_KEY);
+    if (raw){
+      const o = JSON.parse(raw);
+      customStart = typeof o.start === 'string' ? o.start : '';
+      customEnd = typeof o.end === 'string' ? o.end : '';
+    }
+  } catch(_){}
+  if (!customStart || !customEnd){
+    const end = new Date(), start = new Date();
+    start.setDate(start.getDate()-29);
+    customEnd = toDateInput(end);
+    customStart = toDateInput(start);
+  }
+}
+function saveCustomRange(){
+  try { localStorage.setItem(CUSTOM_RANGE_KEY, JSON.stringify({start:customStart, end:customEnd})); } catch(_){}
+}
+function syncCustomControls(){
+  const show = range === 'custom';
+  const box = $('customRangeCtrl');
+  if (box) box.style.display = show ? 'inline-flex' : 'none';
+  if ($('customStart')) $('customStart').value = customStart;
+  if ($('customEnd')) $('customEnd').value = customEnd;
+  if ($('customStart')) $('customStart').max = customEnd;
+  if ($('customEnd')) $('customEnd').min = customStart;
+}
+function applyCustomRange(){
+  let s = ($('customStart') && $('customStart').value) || '';
+  let e = ($('customEnd') && $('customEnd').value) || '';
+  if (!s && !e) return false;            // 两个都空：保持原区间
+  if (!s) s = e;                          // 只填一个：按单日处理
+  if (!e) e = s;
+  if (s > e){ const t=s; s=e; e=t; }       // 起止写反：自动交换，避免无效状态
+  customStart = s; customEnd = e;
+  saveCustomRange();
+  syncCustomControls();
+  renderDaily();
+  return true;
+}
+loadCustomRange();
 let showAll = false;
 let serving = true;
 let chartsReady = false;
@@ -545,15 +602,23 @@ function renderChips(){
 function renderDaily(){
   if (!dailyChart || !data) return;
   const days = (data.days||[]);
-  const n = range === 'all' ? days.length : Math.min(parseInt(range,10), days.length);
-  const slice = days.slice(-n);
+  let slice;
+  if (range === 'custom'){
+    // 自定义：按闭区间 [start, end] 过滤；日期统一 YYYY-MM-DD，字符串比较即可
+    slice = days.filter(d => d.date >= customStart && d.date <= customEnd);
+  } else {
+    const n = range === 'all' ? days.length : Math.min(parseInt(range,10), days.length);
+    slice = days.slice(-n);
+  }
   const agents = (data.agents||[]).filter(a=>filterAgent? a.key===filterAgent : a.total_tokens>0);
   const aKeys = agents.map(a=>a.key);
   let avgTotal=0;
   slice.forEach(d => { aKeys.forEach(k => avgTotal += (d[k]||0)); });
   const avgDaily = slice.length ? Math.round(avgTotal/slice.length) : 0;
-  const rangeLabel = {'1':'今天', '3':'近 3 天', '7':'近 7 天', '14':'近 14 天',
-                      '30':'近 30 天', '90':'近 90 天', 'all':'全部'}[range] || ('近'+range+'天');
+  const rangeLabel = range === 'custom'
+    ? (customStart === customEnd ? customStart : `${customStart.slice(5)} ~ ${customEnd.slice(5)}`)
+    : ({'1':'今天', '3':'近 3 天', '7':'近 7 天', '14':'近 14 天',
+        '30':'近 30 天', '90':'近 90 天', 'all':'全部'}[range] || ('近'+range+'天'));
   const avgEl = document.getElementById('avgDailyLabel');
   if (avgEl) avgEl.textContent = rangeLabel+'平均: '+fmt(avgDaily)+'/天';
   const totalEl = document.getElementById('rangeTotalLabel');
@@ -620,8 +685,15 @@ function renderAgents(){
 }
 
 /* ---------- project grouping ---------- */
-function renderProjects(){
-  if (!projectChart || !data) return;
+const PROJ_PAGE_SIZE = 15;
+let projPageNo = 1;
+function projPage(delta){
+  const all = collectProjects();
+  const total = Math.max(1, Math.ceil(all.length / PROJ_PAGE_SIZE));
+  projPageNo = Math.max(1, Math.min(total, projPageNo + delta));
+  renderProjects();
+}
+function collectProjects(){
   const sessions = (data.sessions||[]);
   const projMap = {};
   sessions.forEach(s => {
@@ -636,7 +708,21 @@ function renderProjects(){
     projMap[proj].agents.add(s.agent_name);
     projMap[proj].count++;
   });
-  const projects = Object.values(projMap).sort((a,b) => b.tokens - a.tokens).slice(0, 15);
+  return Object.values(projMap).sort((a,b) => b.tokens - a.tokens);
+}
+function renderProjects(){
+  if (!projectChart || !data) return;
+  const all = collectProjects();
+  const total = Math.max(1, Math.ceil(all.length / PROJ_PAGE_SIZE));
+  if (projPageNo > total) projPageNo = total;
+  const start = (projPageNo - 1) * PROJ_PAGE_SIZE;
+  const projects = all.slice(start, start + PROJ_PAGE_SIZE);
+  // 更新分页控件状态
+  const info = $('projPageInfo');
+  if (info) info.textContent = `第 ${projPageNo} / ${total} 页（共 ${all.length} 项）`;
+  const prevBtn = $('projPrev'), nextBtn = $('projNext');
+  if (prevBtn) prevBtn.disabled = projPageNo <= 1;
+  if (nextBtn) nextBtn.disabled = projPageNo >= total;
   const series = [{
     type:'bar', barWidth:14,
     data: projects.map(p => ({
@@ -838,13 +924,19 @@ function connectSSE(){
 $('rangeSel').onchange = e => {
   range = e.target.value;
   try { localStorage.setItem(RANGE_KEY, range); } catch(_){}
-  renderDaily();
+  syncCustomControls();
+  if (range === 'custom') applyCustomRange();
+  else renderDaily();
 };
 // 回填上次选择（HTML 里的 selected 只是首屏兜底）
 (function restoreRangeSel(){
   const sel = $('rangeSel');
   if (sel && sel.value !== range) sel.value = range;
+  syncCustomControls();
 })();
+$('customApply').onclick = () => { if (!applyCustomRange()) syncCustomControls(); };
+$('customStart').onkeydown = e => { if (e.key === 'Enter') $('customApply').click(); };
+$('customEnd').onkeydown = e => { if (e.key === 'Enter') $('customApply').click(); };
 $('agentFilter').onchange = () => { currentPage = 1; renderTable(); };
 $('searchBox').oninput = () => { currentPage = 1; renderTable(); };
 $('dateStart').onchange = () => { currentPage = 1; renderTable(); };

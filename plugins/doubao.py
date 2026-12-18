@@ -145,7 +145,11 @@ def _request_page(cookie_str, cursor, timeout=20, retries=3):
         try:
             req = urllib.request.Request(_TIMELINE_URL, data=body,
                                          headers=headers, method="POST")
-            resp = json.loads(urllib.request.urlopen(req, timeout=timeout).read())
+            # 强制直连：忽略进程环境里残留的 HTTP(S)_PROXY。若代理端口已关闭，
+            # urllib 默认走代理会报 WinError 10061「目标计算机积极拒绝」，
+            # 表现为豆包一直「网络/TLS 请求失败」但 cookie 其实是好的。
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp = json.loads(opener.open(req, timeout=timeout).read())
             # 业务层报错藏在 HTTP 200 里（登录过期就是这种典型形态）：
             # 必须在这里拦下，否则会白重试 3 次再翻 200 页，
             # 等 2 分钟最后还误报成「网络问题，cookie 是好的」
@@ -460,6 +464,15 @@ def scan(full, need, mark):
 
     api_pct, api_count, api_daily = _fetch_timeline(cookie)
     if not api_pct or api_pct <= 0:
+        # 区分「接口正常返回空」与「拉取失败」：
+        #  - 接口 code=0、entries=[]（如账号近 30 天确实没用豆包）⇒ _last_error 为 None，
+        #    这是**正常空数据**，不是故障。不能 raise，否则引擎报 error、前端弹
+        #    「cookie 已失效」红条，误导用户以为采集挂了。
+        #  - 真失败（cookie 失效/网络错）⇒ _last_error 有值，照旧 raise 报警。
+        # 正常空数据：返回空结果，但 daily_files 留空 —— 绝不能删库里的历史存档
+        # （高水位那 17.6 亿是真实累积量，接口窗口只覆盖近 30 天，没用就为空）。
+        if _last_error is None:
+            return {'sessions': [], 'daily': [], 'daily_files': []}
         raise RuntimeError(f'豆包用量取不到：{_cookie_hint()}')
 
     # 防衰减：累计量理论上只增不减，若接口值回落则沿用本地高水位
