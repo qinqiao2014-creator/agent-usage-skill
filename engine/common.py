@@ -269,7 +269,7 @@ def cc_rollup_rows(app_type):
             for r in rows if r[0]]
 
 
-def cc_rollup_fallback(agent, local_by_day):
+def cc_rollup_fallback(agent, local_by_day, cwd_resolver=None):
     """CC rollup 兜底：用 cc-switch 长期汇总表补齐本地文件缺失的用量。
 
     返回 (daily_rows, session_rows)，粒度与 plugins/ccswitch.py **完全对齐**：
@@ -286,6 +286,12 @@ def cc_rollup_fallback(agent, local_by_day):
       2. 本地有该日、但 rollup 显著更大（>0.5%）→ 判定本地文件被**裁剪**，
          只补差额（按当日各 model 占比分摊），避免与本地重复计数
       3. 其余情况（含两边相等的多数日）→ 本地为准，跳过
+
+    cwd_resolver(day, model) -> [(cwd, weight), ...]（可选）：
+      历史汇总本身没有工作目录，看板「按项目用量」只能聚合有 cwd 的会话，
+      rollup 伪会话会被整块跳过。若调用方能用别处（如 codex 的
+      state_5.sqlite threads 表）推断当天/该模型的 cwd 分布，就传入该回调，
+      把份额按权重分摊到各 cwd，生成带 cwd 的伪会话；拿不到权重时退回无 cwd。
 
     依据：多个重叠日两边用量几乎完全相等（同源同算法），
     因此「不相等」只可能来自本地文件不完整，而非口径差异。
@@ -311,6 +317,28 @@ def cc_rollup_fallback(agent, local_by_day):
     local_by_day = local_by_day or {}
     daily_rows = []
     agg = {}
+
+    def _make_sess(day, mk, cw, ts_ms):
+        k = (day, mk, cw)
+        s = agg.get(k)
+        if s is None:
+            sid = 'rollup:%s@%s' % (day, mk)
+            if cw:
+                sid += '@' + cw
+            s = {
+                'agent': agent,
+                'session_id': sid,
+                'title': mk.strip() or '历史汇总',
+                'cwd': cw, 'model': mk, 'provider': agent,
+                'created_at': ts_ms, 'last_activity_at': ts_ms,
+                'input_tokens': 0, 'output_tokens': 0,
+                'cache_read_tokens': 0, 'cache_write_tokens': 0,
+                'total_tokens': 0, 'cost': None, 'est': 0,
+                'source_file': rsrc,
+            }
+            agg[k] = s
+        return s
+
     for day, rt in by_day_tot.items():
         lt = local_by_day.get(day, 0)
         if lt == 0:
@@ -338,22 +366,29 @@ def cc_rollup_fallback(agent, local_by_day):
                 assigned += share
             if share <= 0:
                 continue
-            k = (day, mk)
-            s = agg.get(k)
-            if s is None:
-                s = {
-                    'agent': agent,
-                    'session_id': 'rollup:%s@%s' % (day, mk),
-                    'title': mk.strip() or '历史汇总',
-                    'cwd': '', 'model': mk, 'provider': agent,
-                    'created_at': ts_ms, 'last_activity_at': ts_ms,
-                    'input_tokens': 0, 'output_tokens': 0,
-                    'cache_read_tokens': 0, 'cache_write_tokens': 0,
-                    'total_tokens': 0, 'cost': None, 'est': 0,
-                    'source_file': rsrc,
-                }
-                agg[k] = s
-            s['total_tokens'] += share
+            # 有 cwd 权重：把该 (day, model) 的份额按权重分摊到各工作目录
+            weights = []
+            if cwd_resolver is not None:
+                try:
+                    weights = cwd_resolver(day, mk) or []
+                except Exception:
+                    weights = []
+            weights = [(cw, wt) for cw, wt in weights if cw and wt and wt > 0]
+            if weights:
+                wsum = sum(wt for _, wt in weights)
+                if wsum > 0:
+                    w_assigned = 0
+                    for wi, (cw, wt) in enumerate(weights):
+                        if wi == len(weights) - 1:
+                            cshare = share - w_assigned
+                        else:
+                            cshare = int(round(share * wt / wsum))
+                            w_assigned += cshare
+                        if cshare <= 0:
+                            continue
+                        _make_sess(day, mk, cw, ts_ms)['total_tokens'] += cshare
+                    continue
+            _make_sess(day, mk, '', ts_ms)['total_tokens'] += share
     return daily_rows, list(agg.values())
 
 

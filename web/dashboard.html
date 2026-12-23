@@ -554,9 +554,13 @@ function renderKpis(){
 
 
 /* ---------- agent chips ---------- */
-/** 每个 agent 最后活动时间（从 sessions 里取 max last_activity_at） */
+/** 每个 agent 最后活动时间：优先用后端按全量 sessions 汇总的 last_activity_at
+ *  （data.sessions 只保留 token 前 500 条，小会话会被截掉导致误判为"很久没动"） */
 function lastActivityByAgent(){
   const m = {};
+  (data.agents||[]).forEach(a => {
+    if (a.last_activity_at) m[a.key] = a.last_activity_at;
+  });
   (data.sessions||[]).forEach(s => {
     const k = s.agent, ts = s.last_activity_at || 0;
     if (!m[k] || ts > m[k]) m[k] = ts;
@@ -694,6 +698,13 @@ function projPage(delta){
   renderProjects();
 }
 function collectProjects(){
+  // 后端已按全量会话聚合好（data.sessions 只保留 token 前 500 条，前端自己算会漏）
+  if (Array.isArray(data.projects)) {
+    return data.projects.map(p => ({
+      name: p.name, tokens: p.tokens || 0,
+      agents: new Set(p.agents || []), count: p.count || 0
+    }));
+  }
   const sessions = (data.sessions||[]);
   const projMap = {};
   sessions.forEach(s => {

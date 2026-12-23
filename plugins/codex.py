@@ -39,8 +39,104 @@ KEY = 'codex'
 NAME = 'Codex'
 ESTIMATE = False
 WATCH_PATHS = ['%USERPROFILE%\\.codex\\sessions']
+_THREAD_DB = '%USERPROFILE%\\.codex\\state_5.sqlite'
 
 _BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _norm_cwd(c):
+    """去掉 Windows 扩展路径前缀 \\\\?\\，让项目聚合能正常归并。"""
+    if not c:
+        return ''
+    if c.startswith('\\\\?\\'):
+        return c[4:]
+    return c
+
+
+def _load_threads_cwd():
+    """读 codex 的 state_5.sqlite threads 表，取每个线程的 cwd。
+
+    threads 表有每个 thread 的 cwd、model、tokens_used、updated_at_ms。
+    注意：tokens_used 的口径与看板（input+output+cache_read+cache_write）不同，
+    不能当 token 量用；这里只用它做两件事：
+      1. id -> cwd 映射（给本地 rollout 会话补/校正工作目录）
+      2. 历史汇总（cc-switch rollup，无 cwd）按天分摊 cwd 的权重
+    数据库不存在/读失败时返回 ({}, None)，不影响原有采集。
+    """
+    import sqlite3
+    import datetime
+    p = expand(_THREAD_DB)
+    if not os.path.exists(p):
+        return {}, None
+    try:
+        con = sqlite3.connect('file:' + p.replace('\\', '/') + '?mode=ro', uri=True)
+    except sqlite3.Error:
+        return {}, None
+    rows = []
+    try:
+        rows = con.execute(
+            'select id, cwd, model, tokens_used, updated_at_ms, created_at_ms '
+            'from threads').fetchall()
+    except Exception:
+        rows = []
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+    id2cwd = {}
+    day_model_cwd = {}   # (day, model) -> {cwd: weight}
+    day_cwd = {}         # day -> {cwd: weight}
+    for (tid, cwd, model, tu, u, c) in rows:
+        cw = _norm_cwd(cwd)
+        if not cw:
+            continue
+        if tid:
+            id2cwd[tid] = cw
+        w = int(tu or 0)
+        if w <= 0:
+            continue
+        ms = u or c
+        if not ms:
+            continue
+        try:
+            day = time.strftime('%Y-%m-%d', time.localtime(ms / 1000))
+        except Exception:
+            continue
+        mk = model or ''
+        dm = day_model_cwd.setdefault((day, mk), {})
+        dm[cw] = dm.get(cw, 0) + w
+        dd = day_cwd.setdefault(day, {})
+        dd[cw] = dd.get(cw, 0) + w
+
+    if not day_cwd:
+        return id2cwd, None
+
+    def resolver(day, model):
+        """返回 [(cwd, weight), ...]：优先当天同模型，其次当天全部，再邻近日兜底。"""
+        dm = day_model_cwd.get((day, model))
+        if dm:
+            return sorted(dm.items(), key=lambda x: -x[1])
+        dd = day_cwd.get(day)
+        if dd:
+            return sorted(dd.items(), key=lambda x: -x[1])
+        try:
+            d0 = datetime.date.fromisoformat(day)
+        except Exception:
+            return []
+        for delta in range(1, 8):
+            for sign in (-1, 1):
+                try:
+                    dd2 = (d0 + datetime.timedelta(days=sign * delta)).isoformat()
+                except Exception:
+                    continue
+                w = day_cwd.get(dd2)
+                if w:
+                    return sorted(w.items(), key=lambda x: -x[1])
+        return []
+
+    return id2cwd, resolver
 
 
 def _cache_path():
@@ -183,6 +279,7 @@ def scan(full, need, mark):
     allrec = []
     cwd_map = {}
     changed = 0
+    id2cwd, cwd_resolver = _load_threads_cwd()
 
     for p in files:
         try:
@@ -204,7 +301,7 @@ def scan(full, need, mark):
             allrec.extend(recs)
             for r in recs:
                 if r[0] and cwd:
-                    cwd_map[r[0]] = cwd
+                    cwd_map[r[0]] = _norm_cwd(cwd)
 
     if changed:
         _save_cache(newcache)
@@ -238,7 +335,7 @@ def scan(full, need, mark):
                 'agent': KEY,
                 'session_id': ('%s@%s' % (sid, model)) if model else sid,
                 'title': (model or '').strip() or ('会话 %s' % sid[:8]),
-                'cwd': cwd_map.get(sid, ''), 'model': model or '', 'provider': 'codex',
+                'cwd': cwd_map.get(sid) or id2cwd.get(sid, ''), 'model': model or '', 'provider': 'codex',
                 'created_at': ms, 'last_activity_at': ms,
                 'input_tokens': 0, 'output_tokens': 0,
                 'cache_read_tokens': 0, 'cache_write_tokens': 0,
@@ -269,7 +366,8 @@ def scan(full, need, mark):
     # 必须同时补 sessions：看板「总量」取自 sessions 表，只补 daily 会对不上。
     daily_files = codex_daily_files()
     local_by_day = {d: c['tokens'] for d, c in by_day.items()}
-    roll_daily, roll_sess = cc_rollup_fallback(KEY, local_by_day)
+    roll_daily, roll_sess = cc_rollup_fallback(KEY, local_by_day,
+                                               cwd_resolver=cwd_resolver)
     daily_rows += roll_daily
     sessions += roll_sess
 

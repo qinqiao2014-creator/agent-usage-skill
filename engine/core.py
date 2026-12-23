@@ -268,6 +268,7 @@ def build_json(con, now, plugins=None, stats=None):
     days = {}
     models = {}
     sessions = []
+    proj_map = {}
     # 按天真实聚合表（有该表数据的 agent，优先用真实每轮时间戳，不再用会话最后活跃日兜底）
     daily_rows = con.execute(
         'select agent, day, sum(tokens) from daily group by agent, day').fetchall()
@@ -288,8 +289,10 @@ def build_json(con, now, plugins=None, stats=None):
         a = agents.setdefault(agent, {
             'key': agent, 'name': names.get(agent, agent),
             'count': 0, 'total_tokens': 0, 'est_tokens': 0, 'real_tokens': 0,
-            'cost': 0.0, 'est': 0,
+            'cost': 0.0, 'est': 0, 'last_activity_at': 0,
         })
+        if last and last > a['last_activity_at']:
+            a['last_activity_at'] = last
         a['count'] += 1
         a['total_tokens'] += total
         if est:
@@ -308,6 +311,18 @@ def build_json(con, now, plugins=None, stats=None):
         mm = models.setdefault(mkey, {'agent': agent, 'model': model or '(未知)', 'tokens': 0, 'count': 0})
         mm['tokens'] += total
         mm['count'] += 1
+        # 项目聚合：必须在全量 sessions 上算（sessions 输出会被截断，前端自己算会漏量）
+        if cwd:
+            parts = [x for x in cwd.replace('\\', '/').split('/') if x]
+            pname = '/'.join(parts[-2:]) if len(parts) >= 2 else (parts[0] if parts else '')
+            if pname:
+                pm = proj_map.get(pname)
+                if pm is None:
+                    pm = {'name': pname, 'tokens': 0, 'agents': set(), 'count': 0}
+                    proj_map[pname] = pm
+                pm['tokens'] += total
+                pm['agents'].add(names.get(agent, agent))
+                pm['count'] += 1
         sessions.append({
             'agent': agent, 'agent_name': names.get(agent, agent),
             'session_id': sid, 'title': title, 'cwd': cwd, 'model': model,
@@ -362,6 +377,11 @@ def build_json(con, now, plugins=None, stats=None):
         'agents': sorted(agents.values(), key=lambda x: -x['total_tokens']),
         'days': day_series,
         'models': sorted(models.values(), key=lambda x: -x['tokens'])[:30],
+        'projects': sorted(
+            ({'name': p['name'], 'tokens': p['tokens'],
+              'agents': sorted(p['agents']), 'count': p['count']}
+             for p in proj_map.values()),
+            key=lambda x: -x['tokens']),
         'sessions': sessions[:500],
         'session_count': len(sessions),
         'totals': {
